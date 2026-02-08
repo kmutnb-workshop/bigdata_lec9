@@ -1,0 +1,240 @@
+services:
+  # ----------------------------
+  # Data Lake (MinIO - S3 API)
+  # ----------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: lecture9-minio
+    hostname: minio
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"   # S3 endpoint
+      - "9001:9001"   # Console UI
+    volumes:
+      - minio_data:/data
+    networks: [labnet]
+
+  # One-shot init: create buckets used in labs
+  minio-init:
+    image: minio/mc:latest
+    container_name: lecture9-minio-init
+    hostname: minio-init
+    depends_on:
+      - minio
+    networks: [labnet]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}; do
+        echo 'Waiting for MinIO...'; sleep 2;
+      done;
+      mc mb -p local/datasets || true;
+      mc mb -p local/analytics || true;
+      mc mb -p local/streams || true;
+      mc mb -p local/models || true;
+      mc mb -p local/mlflow || true;
+      echo 'MinIO buckets ready: datasets, analytics, streams, models, mlflow';
+      "
+
+  minio-seed:
+    image: minio/mc:latest
+    container_name: lecture9-minio-seed
+    hostname: minio-seed
+    depends_on:
+      - minio
+      - minio-init
+    networks: [labnet]
+    volumes:
+      - ./datasets:/seed:ro
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 minioadmin minioadmin; do
+        echo 'Waiting for MinIO...'; sleep 2;
+      done;
+      mc mb -p local/datasets || true;
+      mc cp /seed/customer_churn_training.csv local/datasets/churn/raw/;
+      mc cp /seed/customer_churn_testing.csv  local/datasets/churn/raw/;
+      mc ls local/datasets/churn/raw/;
+      echo 'Seed done';
+      "
+
+  # ----------------------------
+  # Init: fix permissions for spark event log volume
+  # (named volume defaults to root; Jupyter runs as jovyan=uid1000)
+  # ----------------------------
+  spark-events-init:
+    image: alpine:3.20
+    container_name: lecture9-spark-events-init
+    hostname: spark-events-init
+    user: "0:0"
+    volumes:
+      - spark_events:/opt/spark/events
+    entrypoint: >
+      /bin/sh -c "
+      mkdir -p /opt/spark/events &&
+      chown -R 1000:100 /opt/spark/events &&
+      chmod -R 775 /opt/spark/events &&
+      echo 'spark-events volume permissions fixed';
+      "
+    networks: [labnet]
+
+  # ----------------------------
+  # Spark Standalone Cluster
+  # ----------------------------
+  spark-master:
+    build:
+      context: ./spark
+    container_name: lecture9-spark-master
+    hostname: spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      --host spark-master --port 7077 --webui-port 8080
+    ports:
+      - "7077:7077"   # Spark master
+      - "8080:8080"   # Spark master UI
+    volumes:
+      - ./notebooks:/home/jovyan/work    
+      - spark_events:/opt/spark/events
+      - ./spark/conf:/opt/spark/conf:ro
+    networks: [labnet]
+
+  spark-worker-1:
+    build:
+      context: ./spark
+    container_name: lecture9-spark-worker-1
+    hostname: spark-worker-1
+    depends_on:
+      - spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+      --webui-port 8081
+    environment:
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: "2g"
+    ports:
+      - "8081:8081"   # Worker UI
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - spark_events:/opt/spark/events
+      - ./spark/conf:/opt/spark/conf:ro
+    networks: [labnet]
+
+  spark-worker-2:
+    build:
+      context: ./spark
+    container_name: lecture9-spark-worker-2
+    hostname: spark-worker-2
+    depends_on:
+      - spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+      --webui-port 8082
+    environment:
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: "2g"
+    ports:
+      - "8082:8082"   # Worker UI
+    volumes:
+      - ./notebooks:/home/jovyan/work    
+      - spark_events:/opt/spark/events
+      - ./spark/conf:/opt/spark/conf:ro
+    networks: [labnet]
+
+  # Spark History Server (reads event logs)
+  spark-history:
+    build:
+      context: ./spark
+    container_name: lecture9-spark-history
+    hostname: spark-history
+    depends_on:
+      - spark-master
+      - spark-events-init
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    environment:
+      SPARK_HISTORY_OPTS: >-
+        -Dspark.history.fs.logDirectory=file:/opt/spark/events
+        -Dspark.history.ui.port=18080
+    ports:
+      - "18080:18080"
+    volumes:
+      - spark_events:/opt/spark/events
+      - ./spark/conf:/opt/spark/conf:ro
+    networks: [labnet]
+
+  # ----------------------------
+  # JupyterLab (Driver) + PySpark client
+  # ----------------------------
+  jupyter:
+    build:
+      context: ./jupyter
+    container_name: lecture9-jupyter
+    hostname: jupyter
+    depends_on:
+      - spark-master
+      - minio
+      - minio-init
+      - spark-events-init
+    environment:
+      # Jupyter
+      JUPYTER_TOKEN: easytoken
+      # Spark connectivity
+      SPARK_MASTER: spark://spark-master:7077
+      SPARK_DRIVER_HOST: jupyter
+      # MinIO (S3) - used by spark-defaults.conf too
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "8888:8888"   # JupyterLab
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - spark_events:/opt/spark/events
+    networks: [labnet]
+
+# ----------------------------
+  # [NEW] FastAPI Backend (Inference)
+  # ----------------------------
+  fastapi:
+    build: ./fastapi  # ต้องสร้างโฟลเดอร์ fastapi และมี Dockerfile ด้านใน
+    container_name: lecture9-fastapi
+    depends_on:
+      - minio
+      - spark-master
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "8000:8000"
+    networks: [labnet]
+
+  # ----------------------------
+  # [NEW] Streamlit Frontend (UI)
+  # ----------------------------
+  streamlit:
+    build: ./streamlit # ต้องสร้างโฟลเดอร์ streamlit และมี Dockerfile ด้านใน
+    container_name: lecture9-streamlit
+    depends_on:
+      - fastapi
+    environment:
+      API_URL: http://fastapi:8000/predict
+    ports:
+      - "8501:8501"
+    networks: [labnet]
+
+networks:
+  labnet:
+    name: lecture9_labnet
+
+volumes:
+  minio_data:
+  spark_events:
+
