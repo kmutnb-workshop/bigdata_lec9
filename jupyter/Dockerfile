@@ -1,10 +1,11 @@
-FROM jupyter/scipy-notebook:python-3.11
+# ใช้ Python 3.8 ให้ตรงกับ Spark workers (apache/spark:3.5.1 ใช้ 3.8) เพื่อไม่ให้เกิด PYTHON_VERSION_MISMATCH
+FROM jupyter/scipy-notebook:python-3.8
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless curl ca-certificates &&     rm -rf /var/lib/apt/lists/*
 
-# PySpark client that matches Spark cluster version
-RUN pip install --no-cache-dir pyspark==3.5.1
+# PySpark client that matches Spark cluster version; MinIO Python client for data ingestion
+RUN pip install --no-cache-dir pyspark==3.5.1 minio
 
 # --- S3A/MinIO jars on driver side too (safe even if executors do most FS work)
 ARG HADOOP_AWS_VERSION=3.3.4

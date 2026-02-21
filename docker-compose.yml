@@ -30,6 +30,7 @@ services:
       MINIO_ROOT_PASSWORD: minioadmin
     entrypoint: >
       /bin/sh -c "
+      echo 'Waiting for MinIO to be ready...'; sleep 5;
       until mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD}; do
         echo 'Waiting for MinIO...'; sleep 2;
       done;
@@ -53,6 +54,7 @@ services:
       - ./datasets:/seed:ro
     entrypoint: >
       /bin/sh -c "
+      echo 'Waiting for MinIO...'; sleep 3;
       until mc alias set local http://minio:9000 minioadmin minioadmin; do
         echo 'Waiting for MinIO...'; sleep 2;
       done;
@@ -61,6 +63,38 @@ services:
       mc cp /seed/customer_churn_testing.csv  local/datasets/churn/raw/;
       mc ls local/datasets/churn/raw/;
       echo 'Seed done';
+      "
+
+
+  # Lecture 11 Retail dataset (for segmentation + FP-Growth)
+  # ใช้ไฟล์จาก ./datasets/retail_transactions.csv
+  minio-seed-retail:
+    image: minio/mc:latest
+    container_name: lecture9-minio-seed-retail
+    hostname: minio-seed-retail
+    depends_on:
+      - minio
+      - minio-init
+    networks: [labnet]
+    volumes:
+      - ./datasets:/seed:ro
+    entrypoint: >
+      /bin/sh -c "
+      echo 'Waiting for MinIO...'; sleep 3;
+      until mc alias set local http://minio:9000 minioadmin minioadmin; do
+        echo 'Waiting for MinIO...'; sleep 2;
+      done;
+      mc mb -p local/datasets || true;
+      mc mb -p local/mlflow || true;
+      if [ -f /seed/retail_transactions.csv ]; then
+        mc cp /seed/retail_transactions.csv local/datasets/retail/raw/retail_transactions.csv;
+        echo 'Uploaded retail_transactions.csv to MinIO datasets/retail/raw/';
+      else
+        echo 'WARN: /seed/retail_transactions.csv not found';
+      fi;
+      mc cp /seed/retail/retail.zip local/mlflow/datasets/retail/retail.zip || true;
+      mc ls local/datasets/retail/raw/ || true;
+      echo 'Seed retail done';
       "
 
   # ----------------------------
@@ -188,14 +222,19 @@ services:
       # Spark connectivity
       SPARK_MASTER: spark://spark-master:7077
       SPARK_DRIVER_HOST: jupyter
+      # Python ต้องตรงกันระหว่าง driver กับ worker (ป้องกัน PYTHON_VERSION_MISMATCH)
+      PYSPARK_PYTHON: python3
+      PYSPARK_DRIVER_PYTHON: python3
       # MinIO (S3) - used by spark-defaults.conf too
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
     ports:
       - "8888:8888"   # JupyterLab
+      - "4040:4040"   # Spark Application UI (Jobs/Stages) — เปิดเมื่อมี Spark job รันจาก notebook
     volumes:
       - ./notebooks:/home/jovyan/work
+      - ./datasets:/home/jovyan/work/datasets:ro
       - spark_events:/opt/spark/events
     networks: [labnet]
 
